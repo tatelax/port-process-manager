@@ -1,0 +1,337 @@
+const vscode = require('vscode');
+const { exec } = require('child_process');
+const { promisify } = require('util');
+
+const execAsync = promisify(exec);
+
+/**
+ * @param {vscode.ExtensionContext} context
+ */
+function activate(context) {
+    let disposable = vscode.commands.registerCommand('portProcessManager.showProcesses', async function () {
+        const panel = vscode.window.createWebviewPanel(
+            'portProcessManager',
+            'Port Process Manager',
+            vscode.ViewColumn.One,
+            {
+                enableScripts: true
+            }
+        );
+
+        // Initial load
+        await updateProcessList(panel);
+
+        // Handle messages from the webview
+        panel.webview.onDidReceiveMessage(
+            async message => {
+                console.log('Received message from webview:', message);
+                switch (message.command) {
+                    case 'refresh':
+                        console.log('Handling refresh command');
+                        await updateProcessList(panel);
+                        break;
+                    case 'kill':
+                        console.log('Handling kill command for PID:', message.pid);
+                        await killProcess(message.pid, panel);
+                        break;
+                    default:
+                        console.log('Unknown command:', message.command);
+                }
+            },
+            undefined,
+            context.subscriptions
+        );
+    });
+
+    context.subscriptions.push(disposable);
+}
+
+async function getProcesses() {
+    try {
+        // Use ss (socket statistics) to get listening ports with process info
+        // -tulpn: tcp, udp, listening, process, numeric
+        let stdout;
+        try {
+            const result = await execAsync('ss -tulpn 2>&1');
+            stdout = result.stdout;
+        } catch (e) {
+            // Fallback to netstat if ss fails
+            try {
+                const result = await execAsync('netstat -tulpn 2>&1');
+                stdout = result.stdout;
+            } catch (e2) {
+                throw new Error('Neither ss nor netstat commands are available. Please install iproute2 or net-tools package.');
+            }
+        }
+
+        const lines = stdout.split('\n');
+        const processes = [];
+        const seenPids = new Set();
+
+        for (const line of lines) {
+            // Skip header and empty lines
+            if (!line || line.startsWith('Netid') || line.startsWith('Active') || line.startsWith('Proto')) {
+                continue;
+            }
+
+            // Parse ss output format
+            const ssMatch = line.match(/LISTEN\s+\d+\s+\d+\s+([^:]+):(\d+)\s+.*users:\(\("([^"]+)",pid=(\d+)/);
+            // Parse netstat output format
+            const netstatMatch = line.match(/^(tcp|udp)\s+\d+\s+\d+\s+([^:]+):(\d+)\s+.*\s+(\d+)\/(.+)$/);
+
+            let protocol, address, port, pid, processName;
+
+            if (ssMatch) {
+                [, address, port, processName, pid] = ssMatch;
+                protocol = line.startsWith('tcp') ? 'tcp' : 'udp';
+            } else if (netstatMatch) {
+                [, protocol, address, port, pid, processName] = netstatMatch;
+            } else {
+                continue;
+            }
+
+            // Skip if we've already seen this PID
+            if (seenPids.has(pid)) {
+                continue;
+            }
+            seenPids.add(pid);
+
+            // Get more process details
+            let cmdline = '';
+            let cwd = '';
+            try {
+                const { stdout: cmdlineOut } = await execAsync(`cat /proc/${pid}/cmdline 2>/dev/null | tr '\\0' ' '`);
+                cmdline = cmdlineOut.trim() || processName;
+            } catch (e) {
+                cmdline = processName;
+            }
+
+            try {
+                const { stdout: cwdOut } = await execAsync(`readlink /proc/${pid}/cwd 2>/dev/null`);
+                cwd = cwdOut.trim();
+            } catch (e) {
+                cwd = '';
+            }
+
+            processes.push({
+                protocol,
+                address: address === '0.0.0.0' ? 'All Interfaces' : address === '127.0.0.1' ? 'Localhost' : address,
+                port,
+                pid,
+                processName,
+                cmdline,
+                cwd
+            });
+        }
+
+        // Sort by port number
+        processes.sort((a, b) => parseInt(a.port) - parseInt(b.port));
+
+        return processes;
+    } catch (error) {
+        console.error('Error getting processes:', error);
+        return [];
+    }
+}
+
+async function updateProcessList(panel) {
+    const processes = await getProcesses();
+    panel.webview.html = getWebviewContent(processes);
+}
+
+async function killProcess(pid, panel) {
+    try {
+        console.log(`Attempting to kill process ${pid}`);
+        const result = await execAsync(`kill -9 ${pid}`);
+        console.log(`Kill command result:`, result);
+        vscode.window.showInformationMessage(`Process ${pid} killed successfully`);
+        // Refresh the list after a short delay
+        setTimeout(async () => {
+            await updateProcessList(panel);
+        }, 500);
+    } catch (error) {
+        console.error(`Error killing process ${pid}:`, error);
+        vscode.window.showErrorMessage(`Failed to kill process ${pid}: ${error.message}`);
+    }
+}
+
+function getWebviewContent(processes) {
+    const processRows = processes.map(p => `
+        <tr>
+            <td>${p.protocol.toUpperCase()}</td>
+            <td><strong>${p.port}</strong></td>
+            <td>${p.address}</td>
+            <td>${p.pid}</td>
+            <td title="${escapeHtml(p.cmdline)}">${escapeHtml(p.processName)}</td>
+            <td title="${escapeHtml(p.cmdline)}" class="cmdline">${escapeHtml(p.cmdline.substring(0, 80))}${p.cmdline.length > 80 ? '...' : ''}</td>
+            <td>${escapeHtml(p.cwd || 'N/A')}</td>
+            <td>
+                <button class="kill-btn" onclick="killProcess(${p.pid}, event)">Kill</button>
+            </td>
+        </tr>
+    `).join('');
+
+    return `<!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Port Process Manager</title>
+        <style>
+            body {
+                font-family: var(--vscode-font-family);
+                color: var(--vscode-foreground);
+                background-color: var(--vscode-editor-background);
+                padding: 20px;
+            }
+            h1 {
+                color: var(--vscode-foreground);
+                margin-bottom: 20px;
+            }
+            .header {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                margin-bottom: 20px;
+            }
+            .refresh-btn {
+                background-color: var(--vscode-button-background);
+                color: var(--vscode-button-foreground);
+                border: none;
+                padding: 8px 16px;
+                cursor: pointer;
+                border-radius: 2px;
+                font-size: 14px;
+            }
+            .refresh-btn:hover {
+                background-color: var(--vscode-button-hoverBackground);
+            }
+            table {
+                width: 100%;
+                border-collapse: collapse;
+                background-color: var(--vscode-editor-background);
+            }
+            th, td {
+                text-align: left;
+                padding: 12px 8px;
+                border-bottom: 1px solid var(--vscode-panel-border);
+            }
+            th {
+                background-color: var(--vscode-editorGroupHeader-tabsBackground);
+                font-weight: 600;
+                position: sticky;
+                top: 0;
+            }
+            tr:hover {
+                background-color: var(--vscode-list-hoverBackground);
+            }
+            .kill-btn {
+                background-color: var(--vscode-statusBarItem-errorBackground, #f44336);
+                color: white;
+                border: none;
+                padding: 6px 12px;
+                cursor: pointer;
+                border-radius: 2px;
+                font-size: 12px;
+            }
+            .kill-btn:hover {
+                opacity: 0.8;
+            }
+            .cmdline {
+                font-family: var(--vscode-editor-font-family);
+                font-size: 12px;
+                max-width: 300px;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .empty-state {
+                text-align: center;
+                padding: 40px;
+                color: var(--vscode-descriptionForeground);
+            }
+            .count {
+                color: var(--vscode-descriptionForeground);
+                font-size: 14px;
+            }
+        </style>
+    </head>
+    <body>
+        <div class="header">
+            <div>
+                <h1>Port Process Manager</h1>
+                <span class="count">${processes.length} process${processes.length !== 1 ? 'es' : ''} listening on ports</span>
+            </div>
+            <button class="refresh-btn" onclick="refresh()">Refresh</button>
+        </div>
+
+        ${processes.length > 0 ? `
+            <table>
+                <thead>
+                    <tr>
+                        <th>Protocol</th>
+                        <th>Port</th>
+                        <th>Address</th>
+                        <th>PID</th>
+                        <th>Process</th>
+                        <th>Command</th>
+                        <th>Working Dir</th>
+                        <th>Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${processRows}
+                </tbody>
+            </table>
+        ` : `
+            <div class="empty-state">
+                <p>No processes found listening on ports</p>
+            </div>
+        `}
+
+        <script>
+            const vscode = acquireVsCodeApi();
+
+            function refresh() {
+                console.log('Refresh button clicked');
+                vscode.postMessage({ command: 'refresh' });
+            }
+
+            function killProcess(pid, event) {
+                console.log('Kill button clicked for PID:', pid);
+
+                // Disable the button and show feedback
+                const button = event.target;
+                button.disabled = true;
+                button.textContent = 'Killing...';
+                button.style.opacity = '0.5';
+
+                console.log('Sending kill command to extension');
+                vscode.postMessage({
+                    command: 'kill',
+                    pid: pid
+                });
+                console.log('Kill message posted successfully');
+            }
+        </script>
+    </body>
+    </html>`;
+}
+
+function escapeHtml(text) {
+    const map = {
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#039;'
+    };
+    return text.replace(/[&<>"']/g, m => map[m]);
+}
+
+function deactivate() {}
+
+module.exports = {
+    activate,
+    deactivate
+};

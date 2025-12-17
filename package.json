@@ -1,0 +1,57 @@
+{
+  "name": "port-process-manager",
+  "displayName": "Port Process Manager",
+  "description": "View and kill processes running on ports in Linux",
+  "version": "1.1.0",
+  "publisher": "local",
+  "author": {
+    "name": "tatelax"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tatelax/port-process-manager"
+  },
+  "engines": {
+    "vscode": "^1.60.0"
+  },
+  "categories": ["Other"],
+  "keywords": [
+    "port",
+    "process",
+    "kill",
+    "linux",
+    "network",
+    "monitoring"
+  ],
+  "icon": "icon.png",
+  "activationEvents": ["onView:portProcessManager.sidebar"],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "portProcessManager",
+          "title": "Port Process Manager",
+          "icon": "$(plug)"
+        }
+      ]
+    },
+    "views": {
+      "portProcessManager": [
+        {
+          "type": "webview",
+          "id": "portProcessManager.sidebar",
+          "name": "Processes on Ports"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "portProcessManager.refresh",
+        "title": "Refresh Process List",
+        "icon": "$(refresh)"
+      }
+    ]
+  }
+}
